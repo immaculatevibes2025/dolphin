@@ -4,6 +4,7 @@
 #define AX_WII  // Used in AXVoice.
 
 #include "Core/HW/DSPHLE/UCodes/AXWii.h"
+#include "Core/HW/DSPHLE/ShadowLLE.h"
 
 #include <array>
 
@@ -621,6 +622,7 @@ void AXWiiUCode::OutputSamples(u32 lr_addr, u32 surround_addr, u16 volume, bool 
   }
 
   memory.CopyToEmu(lr_addr, buffer.data(), sizeof(buffer));
+  ::DSPHLE::Shadow::OnHLEOutput(lr_addr, buffer.data(), 3 * 32);
   m_mail_handler.PushMail(DSP_SYNC, true);
 }
 

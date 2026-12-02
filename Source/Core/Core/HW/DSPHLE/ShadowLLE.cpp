@@ -8,9 +8,11 @@
 #endif
 
 #include <array>
+#include <ctime>
 #include <string>
 #include <vector>
 
+#include <fmt/chrono.h>
 #include <fmt/format.h>
 
 #include "Common/CommonPaths.h"
@@ -19,6 +21,7 @@
 #include "Common/Logging/Log.h"
 #include "Common/Swap.h"
 #include "Core/Config/MainSettings.h"
+#include "Core/ConfigManager.h"
 #include "Core/DSP/DSPCore.h"
 #include "Core/DSP/DSPTables.h"
 #include "Core/DSP/Interpreter/DSPInterpreter.h"
@@ -31,7 +34,7 @@ constexpr u32 kSampleRate = 32000;
 // Short wait: if the shadow is busy it takes the mail later on its own, and a
 // long wait here slows emulation (audible as crackling).
 constexpr int kMaxCyclesPerMail = 4000;
-constexpr u32 kFrameBytes = 5 * 32 * 4;  // one AX frame: 160 stereo s16 samples
+constexpr size_t kMaxPending = 24;  // output frames awaiting the shadow's data
 
 class WavWriter
 {
@@ -177,22 +180,30 @@ struct State
   WavWriter hle_wav, lle_wav;
   BusWriter bus_wav;
   u64 bus_frames = 0;
-  // Output addresses HLE wrote recently; shadow DMAs to these are audio frames.
-  std::array<u32, 8> recent_out{};
-  u32 recent_pos = 0;
-  u64 hle_frames = 0, lle_frames = 0;
+  // Output frames HLE wrote recently. The shadow's DMA writes into the same
+  // regions are its version of that frame; they may arrive in pieces.
+  //   interleaved (AX, AXWii): one region of R,L big-endian pairs
+  //   split (Zelda): a left region and a right region of big-endian samples
+  struct Pending
+  {
+    u32 l_addr = 0, r_addr = 0;  // r_addr == 0: interleaved
+    u32 bytes = 0;               // bytes per region
+    std::vector<u16> l, r;       // shadow data in host order
+    u32 l_filled = 0, r_filled = 0;
+    u64 seq = 0;
+  };
+  std::vector<Pending> pending;
+  u64 next_seq = 0;
+  u64 hle_frames = 0, lle_frames = 0, lle_missing = 0;
   u32 mails_logged = 0;
-  u32 dma_logged = 0;
-  // Frame being assembled from the shadow's output DMAs (which may arrive in pieces).
-  std::array<u16, kFrameBytes / 2> frame{};
-  u32 frame_addr = 0;
-  u32 frame_filled = 0;
+  u32 dma_logged = 0, dma_read_logged = 0;
   u32 stuck_mails = 0;
   u64 updates = 0;
 };
 
 State* s_state = nullptr;
-void FlushShadowFrame();
+using Pending = State::Pending;
+void Drain(bool all);
 bool s_failed = false;
 u32 s_seen = 0;  // bitmask of steps already logged once
 
@@ -339,21 +350,30 @@ void Initialize()
   s_state->core->Reset();
   NOTICE_LOG_FMT(DSPHLE, "ShadowLLE: core reset done");
 
-  const std::string dir = File::GetUserPath(D_DUMPAUDIO_IDX);
-  File::CreateFullPath(dir);
-  s_state->hle_wav.Open(dir + "shadow_hle.wav");
-  s_state->lle_wav.Open(dir + "shadow_lle.wav");
-  s_state->bus_wav.Open(dir + "shadow_hle_buses.wav");
-  NOTICE_LOG_FMT(DSPHLE, "ShadowLLE: enabled, writing {}shadow_hle.wav / shadow_lle.wav", dir);
+  // One set of files per session, named after the game, so running several
+  // games in a row keeps each one's results.
+  std::string id = SConfig::GetInstance().GetGameID();
+  if (id.empty())
+    id = "unknown";
+  const std::string prefix = File::GetUserPath(D_DUMPAUDIO_IDX) + "shadow_" + id + "_" +
+                             fmt::format("{:%Y-%m-%d_%H-%M-%S}", fmt::localtime(std::time(nullptr)));
+  File::CreateFullPath(File::GetUserPath(D_DUMPAUDIO_IDX));
+  s_state->hle_wav.Open(prefix + "_hle.wav");
+  s_state->lle_wav.Open(prefix + "_lle.wav");
+  s_state->bus_wav.Open(prefix + "_buses.wav");
+  NOTICE_LOG_FMT(DSPHLE, "ShadowLLE: enabled, writing {}_hle.wav / _lle.wav", prefix);
 }
 
 void Shutdown()
 {
   if (!s_state)
     return;
-  FlushShadowFrame();
-  NOTICE_LOG_FMT(DSPHLE, "ShadowLLE: shutting down, {} HLE frames, {} LLE frames, {} bus frames",
-                 s_state->hle_frames, s_state->lle_frames, s_state->bus_frames);
+  NOTICE_LOG_FMT(DSPHLE,
+                 "ShadowLLE: shutting down, {} HLE frames, {} LLE frames ({} never arrived), {} "
+                 "bus frames",
+                 s_state->hle_frames, s_state->lle_frames, s_state->lle_missing,
+                 s_state->bus_frames);
+  Drain(true);
   s_state->hle_wav.Close();
   s_state->lle_wav.Close();
   s_state->bus_wav.Close();
@@ -438,11 +458,99 @@ void OnUpdate(int cycles)
   Run(cycles);
 }
 
+namespace
+{
+void WriteLLE(const Pending& p)
+{
+  auto& st = *s_state;
+  const u32 n = p.r_addr ? p.bytes / 2 : p.bytes / 4;
+  std::vector<s16> lr(n * 2);
+  for (u32 i = 0; i < n; ++i)
+  {
+    if (p.r_addr)
+    {
+      lr[2 * i + 0] = s16(p.l[i]);
+      lr[2 * i + 1] = s16(p.r[i]);
+    }
+    else
+    {
+      // R,L pairs -> L,R
+      lr[2 * i + 0] = s16(p.l[2 * i + 1]);
+      lr[2 * i + 1] = s16(p.l[2 * i + 0]);
+    }
+  }
+  st.lle_wav.Write(lr.data(), n);
+  ++st.lle_frames;
+}
+
+bool Complete(const Pending& p)
+{
+  return p.l_filled >= p.bytes && (p.r_addr == 0 || p.r_filled >= p.bytes);
+}
+
+// Write out completed frames in order; a frame the shadow never wrote is
+// written as silence once it is too old, so both files keep the same length.
+void Drain(bool all)
+{
+  auto& st = *s_state;
+  while (!st.pending.empty())
+  {
+    Pending& p = st.pending.front();
+    if (!Complete(p) && !all && st.pending.size() <= kMaxPending)
+      break;
+    if (!Complete(p))
+      ++st.lle_missing;
+    WriteLLE(p);
+    st.pending.erase(st.pending.begin());
+  }
+}
+
+void AddPending(u32 l_addr, u32 r_addr, u32 bytes)
+{
+  auto& st = *s_state;
+  Pending p;
+  p.l_addr = l_addr;
+  p.r_addr = r_addr;
+  p.bytes = bytes;
+  p.l.assign(r_addr ? bytes / 2 : bytes / 2, 0);
+  if (r_addr)
+    p.r.assign(bytes / 2, 0);
+  p.seq = st.next_seq++;
+  st.pending.push_back(std::move(p));
+  Drain(false);
+}
+
+void WriteHLE(const std::vector<s16>& lr, u32 n)
+{
+  s_state->hle_wav.Write(lr.data(), n);
+  ++s_state->hle_frames;
+}
+
+// Finds the pending frame region a shadow DMA of [addr, addr+size) falls in.
+// Returns the frame and whether it hit the right-channel region.
+Pending* FindRegion(u32 addr, u32 size, bool* is_right)
+{
+  for (auto it = s_state->pending.rbegin(); it != s_state->pending.rend(); ++it)
+  {
+    if (addr >= it->l_addr && addr + size <= it->l_addr + it->bytes)
+    {
+      *is_right = false;
+      return &*it;
+    }
+    if (it->r_addr && addr >= it->r_addr && addr + size <= it->r_addr + it->bytes)
+    {
+      *is_right = true;
+      return &*it;
+    }
+  }
+  return nullptr;
+}
+}  // namespace
+
 void OnHLEOutput(u32 addr, const s16* samples_be, u32 num_frames)
 {
   if (!s_state)
     return;
-  s_state->recent_out[s_state->recent_pos++ % s_state->recent_out.size()] = addr;
   std::vector<s16> lr(num_frames * 2);
   for (u32 i = 0; i < num_frames; ++i)
   {
@@ -450,30 +558,23 @@ void OnHLEOutput(u32 addr, const s16* samples_be, u32 num_frames)
     lr[2 * i + 0] = s16(Common::swap16(u16(samples_be[2 * i + 1])));
     lr[2 * i + 1] = s16(Common::swap16(u16(samples_be[2 * i + 0])));
   }
-  s_state->hle_wav.Write(lr.data(), num_frames);
-  ++s_state->hle_frames;
+  WriteHLE(lr, num_frames);
+  AddPending(addr, 0, num_frames * 4);
 }
 
-namespace
+void OnHLEOutputSplit(u32 l_addr, u32 r_addr, const s16* left, const s16* right, u32 num_samples)
 {
-void FlushShadowFrame()
-{
-  auto& st = *s_state;
-  if (st.frame_filled == 0)
+  if (!s_state)
     return;
-  // DSP words in host order, R,L pairs -> WAV L,R.
-  std::vector<s16> lr(kFrameBytes / 2);
-  for (u32 i = 0; i < kFrameBytes / 4; ++i)
+  std::vector<s16> lr(num_samples * 2);
+  for (u32 i = 0; i < num_samples; ++i)
   {
-    lr[2 * i + 0] = s16(st.frame[2 * i + 1]);
-    lr[2 * i + 1] = s16(st.frame[2 * i + 0]);
+    lr[2 * i + 0] = left[i];
+    lr[2 * i + 1] = right[i];
   }
-  st.lle_wav.Write(lr.data(), kFrameBytes / 4);
-  ++st.lle_frames;
-  st.frame.fill(0);
-  st.frame_filled = 0;
+  WriteHLE(lr, num_samples);
+  AddPending(l_addr, r_addr, num_samples * 2);
 }
-}  // namespace
 
 void OnHLEBuses(const int* const bufs[6])
 {
@@ -493,32 +594,45 @@ void OnShadowDMAFromDSP(const u16* src, u32 addr, u32 size)
     return;
   FirstTime(8, "DMA from shadow DSP");
   auto& st = *s_state;
-  // Is this write inside one of the output buffers HLE wrote recently?
-  u32 base = 0;
-  for (u32 a : st.recent_out)
-  {
-    if (a != 0 && addr >= a && addr + size <= a + kFrameBytes)
-      base = a;
-  }
-  if (st.dma_logged < 40)
+  bool right = false;
+  Pending* p = FindRegion(addr, size, &right);
+  if (p && st.dma_logged < 40)
   {
     ++st.dma_logged;
-    NOTICE_LOG_FMT(DSPHLE, "ShadowLLE: shadow DMA to {:08x} size {:x}{}", addr, size,
-                   base ? fmt::format(" (output buffer {:08x} +{:x})", base, addr - base) : "");
+    NOTICE_LOG_FMT(DSPHLE, "ShadowLLE: shadow output write {:08x} size {:x} ({} +{:x})", addr, size,
+                   right ? "right buffer" : "buffer", addr - (right ? p->r_addr : p->l_addr));
   }
-  if (base == 0)
+  if (!p)
     return;
-  // A write to a different buffer, or back to the start, begins a new frame.
-  if (base != st.frame_addr || addr == base)
+  std::vector<u16>& buf = right ? p->r : p->l;
+  const u32 off = (addr - (right ? p->r_addr : p->l_addr)) / 2;
+  for (u32 i = 0; i < size / 2 && off + i < buf.size(); ++i)
+    buf[off + i] = src[i];
+  (right ? p->r_filled : p->l_filled) += size;
+  Drain(false);
+}
+
+void OnShadowDMAToDSP(u16* dst, u32 addr, u32 size)
+{
+  if (!s_state)
+    return;
+  // A read of an output buffer means the ucode mixes into what is already
+  // there. Memory holds HLE's version, so give the shadow its own data (or
+  // silence if it has not written that part yet), and log it.
+  bool right = false;
+  Pending* p = FindRegion(addr, size, &right);
+  if (!p)
+    return;
+  auto& st = *s_state;
+  if (st.dma_read_logged < 20)
   {
-    FlushShadowFrame();
-    st.frame_addr = base;
+    ++st.dma_read_logged;
+    NOTICE_LOG_FMT(DSPHLE, "ShadowLLE: shadow READ of output {:08x} size {:x}; using its own data",
+                   addr, size);
   }
-  const u32 off = (addr - base) / 2;
-  for (u32 i = 0; i < size / 2 && off + i < st.frame.size(); ++i)
-    st.frame[off + i] = src[i];
-  st.frame_filled += size;
-  if (st.frame_filled >= kFrameBytes)
-    FlushShadowFrame();
+  const std::vector<u16>& buf = right ? p->r : p->l;
+  const u32 off = (addr - (right ? p->r_addr : p->l_addr)) / 2;
+  for (u32 i = 0; i < size / 2 && off + i < buf.size(); ++i)
+    dst[i] = buf[off + i];
 }
 }  // namespace DSPHLE::Shadow

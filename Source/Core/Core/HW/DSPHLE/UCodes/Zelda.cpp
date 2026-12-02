@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "Core/HW/DSPHLE/UCodes/Zelda.h"
+#include "Core/HW/DSPHLE/ShadowLLE.h"
 
 #include <algorithm>
 #include <array>
@@ -1456,6 +1457,9 @@ void ZeldaAudioRenderer::FinalizeFrame()
   auto& memory = m_system.GetMemory();
   memory.CopyToEmuSwapped(m_output_lbuf_addr, m_buf_front_left.data(), sizeof(m_buf_front_left));
   memory.CopyToEmuSwapped(m_output_rbuf_addr, m_buf_front_right.data(), sizeof(m_buf_front_right));
+  ::DSPHLE::Shadow::OnHLEOutputSplit(
+      m_output_lbuf_addr, m_output_rbuf_addr, reinterpret_cast<const s16*>(m_buf_front_left.data()),
+      reinterpret_cast<const s16*>(m_buf_front_right.data()), u32(m_buf_front_left.size()));
   m_output_lbuf_addr += sizeof(m_buf_front_left);
   m_output_rbuf_addr += sizeof(m_buf_front_right);
 

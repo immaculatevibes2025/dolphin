@@ -10,7 +10,9 @@
 // Output (User/Dump/Audio):
 //   shadow_hle.wav  - what DSP HLE produced, frame by frame
 //   shadow_lle.wav  - what the real ucode produced for the same frames
-// Enable with [DSP] ShadowLLE = True in Dolphin.ini. GameCube AX ucodes only.
+// Files are named shadow_<game id>_<date-time>_{hle,lle,buses}.wav.
+// Enable with [DSP] ShadowLLE = True in Dolphin.ini. Covers the AX (GameCube),
+// AXWii and Zelda-family ucodes.
 
 #pragma once
 
@@ -32,6 +34,13 @@ void OnUpdate(int cycles);
 // Called by an HLE ucode when it writes a finished output frame.
 // samples: interleaved big-endian s16 R,L pairs as written to emulated memory.
 void OnHLEOutput(u32 addr, const s16* samples_be, u32 num_frames);
+
+// Same, for ucodes that write separate left and right buffers (Zelda family).
+// left/right: host-order s16 samples.
+void OnHLEOutputSplit(u32 l_addr, u32 r_addr, const s16* left, const s16* right, u32 num_samples);
+
+// Called from DSP::Host::DMAToDSP while the shadow runs.
+void OnShadowDMAToDSP(u16* dst, u32 addr, u32 size);
 
 // Called by HLE AX once per frame in DPL2 mode with its internal buses, each
 // 160 samples: main L, main R (before AUXB is mixed in), AUXB L/R as uploaded

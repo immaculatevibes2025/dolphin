@@ -43,6 +43,8 @@ void DMAToDSP(u16* dst, u32 addr, u32 size)
   auto& system = Core::System::GetInstance();
   auto& memory = system.GetMemory();
   memory.CopyFromEmuSwapped(dst, addr, size);
+  if (DSPHLE::Shadow::IsRunning())
+    DSPHLE::Shadow::OnShadowDMAToDSP(dst, addr, size);
 }
 
 void DMAFromDSP(const u16* src, u32 addr, u32 size)

@@ -12,7 +12,6 @@
 #include <string>
 #include <vector>
 
-#include <fmt/chrono.h>
 #include <fmt/format.h>
 
 #include "Common/CommonPaths.h"
@@ -202,6 +201,20 @@ struct State
 };
 
 State* s_state = nullptr;
+
+std::string LocalTimestamp()
+{
+  const std::time_t t = std::time(nullptr);
+  std::tm tm{};
+#ifdef _WIN32
+  localtime_s(&tm, &t);
+#else
+  localtime_r(&t, &tm);
+#endif
+  char buf[32];
+  std::strftime(buf, sizeof(buf), "%Y-%m-%d_%H-%M-%S", &tm);
+  return buf;
+}
 using Pending = State::Pending;
 void Drain(bool all);
 bool s_failed = false;
@@ -356,7 +369,7 @@ void Initialize()
   if (id.empty())
     id = "unknown";
   const std::string prefix = File::GetUserPath(D_DUMPAUDIO_IDX) + "shadow_" + id + "_" +
-                             fmt::format("{:%Y-%m-%d_%H-%M-%S}", fmt::localtime(std::time(nullptr)));
+                             LocalTimestamp();
   File::CreateFullPath(File::GetUserPath(D_DUMPAUDIO_IDX));
   s_state->hle_wav.Open(prefix + "_hle.wav");
   s_state->lle_wav.Open(prefix + "_lle.wav");

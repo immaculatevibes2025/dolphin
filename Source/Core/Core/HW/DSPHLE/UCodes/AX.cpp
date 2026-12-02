@@ -375,6 +375,10 @@ void AXUCode::SetupProcessing(u32 init_addr)
 {
   m_dpl2_rears = false;
   m_prev_dpl2_frame = m_old_dpl2_frame;
+  if (m_old_dpl2_frame)
+    m_dpl2_hold = 64;  // ~320 ms
+  else if (m_dpl2_hold > 0)
+    --m_dpl2_hold;
   m_old_dpl2_frame = false;
   m_auxb_dpl2_mixed = false;
   const std::array<BufferDesc, 9> buffers = {{
@@ -795,7 +799,7 @@ void AXUCode::MixAUXBLR(u32 ul_addr, u32 dl_addr)
   // HLE surround: in old-ucode DPL2 mode AUXB L/R are the rear channels.
   // Keep them separate so OutputSamples encodes them as rears instead of
   // adding them to the fronts.
-  const bool as_rears = m_old_dpl2_frame || m_prev_dpl2_frame;
+  const bool as_rears = m_old_dpl2_frame || m_prev_dpl2_frame || m_dpl2_hold > 0;
   const bool old_ucode = m_crc == 0x4e8a8b21;
   // The surround components are mixed here, so OutputSamples must not encode
   // AUXB a second time.

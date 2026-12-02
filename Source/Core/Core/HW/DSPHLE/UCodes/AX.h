@@ -197,6 +197,10 @@ protected:
   // Sticky copy from the previous frame, in case the ucode mixes AUXB before
   // this frame's voices have been processed.
   bool m_prev_dpl2_frame = false;
+  // DPL2 mode stays on for this many frames after a DPL2 voice was last seen.
+  // Soul Calibur 2 leaves every third frame without a DPL2 voice, which used
+  // to drop those frames back to the stereo AUXB mix (shadow-LLE comparison).
+  u32 m_dpl2_hold = 0;
   // Set when MIX_AUXB_LR already mixed AUXB into the fronts the way the real
   // ucode does in DPL2 mode, so OutputSamples must not encode it again.
   bool m_auxb_dpl2_mixed = false;

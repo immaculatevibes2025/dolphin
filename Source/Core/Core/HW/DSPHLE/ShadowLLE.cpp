@@ -7,6 +7,7 @@
 #include <windows.h>
 #endif
 
+#include <algorithm>
 #include <array>
 #include <ctime>
 #include <string>
@@ -607,22 +608,59 @@ void OnShadowDMAFromDSP(const u16* src, u32 addr, u32 size)
     return;
   FirstTime(8, "DMA from shadow DSP");
   auto& st = *s_state;
-  bool right = false;
-  Pending* p = FindRegion(addr, size, &right);
-  if (p && st.dma_logged < 40)
+  // A write may cover several output frames at once (the Zelda ucode writes
+  // larger blocks than HLE does), so place it piece by piece: each piece goes
+  // to whichever pending frame region holds that address.
+  u32 done = 0;
+  u32 placed = 0;
+  while (done < size)
+  {
+    const u32 a = addr + done;
+    Pending* hit = nullptr;
+    bool right = false;
+    for (auto it = st.pending.rbegin(); it != st.pending.rend() && !hit; ++it)
+    {
+      if (a >= it->l_addr && a < it->l_addr + it->bytes)
+      {
+        hit = &*it;
+        right = false;
+      }
+      else if (it->r_addr && a >= it->r_addr && a < it->r_addr + it->bytes)
+      {
+        hit = &*it;
+        right = true;
+      }
+    }
+    if (!hit)
+    {
+      done += 2;
+      continue;
+    }
+    const u32 base = right ? hit->r_addr : hit->l_addr;
+    const u32 n = std::min(size - done, base + hit->bytes - a);
+    std::vector<u16>& buf = right ? hit->r : hit->l;
+    for (u32 i = 0; i < n / 2; ++i)
+      buf[(a - base) / 2 + i] = src[done / 2 + i];
+    (right ? hit->r_filled : hit->l_filled) += n;
+    placed += n;
+    done += n;
+  }
+  if (st.dma_logged < 40)
   {
     ++st.dma_logged;
-    NOTICE_LOG_FMT(DSPHLE, "ShadowLLE: shadow output write {:08x} size {:x} ({} +{:x})", addr, size,
-                   right ? "right buffer" : "buffer", addr - (right ? p->r_addr : p->l_addr));
+    std::string near;
+    if (!st.pending.empty())
+    {
+      const auto& p = st.pending.back();
+      near = p.r_addr ? fmt::format(" (newest HLE frame: L {:08x} R {:08x}, {:x} bytes each)",
+                                    p.l_addr, p.r_addr, p.bytes) :
+                        fmt::format(" (newest HLE frame: {:08x}, {:x} bytes)", p.l_addr, p.bytes);
+    }
+    NOTICE_LOG_FMT(DSPHLE, "ShadowLLE: shadow write {:08x} size {:x}, {:x} bytes placed{}", addr,
+                   size, placed, placed ? std::string() : near);
   }
-  if (!p)
-    return;
-  std::vector<u16>& buf = right ? p->r : p->l;
-  const u32 off = (addr - (right ? p->r_addr : p->l_addr)) / 2;
-  for (u32 i = 0; i < size / 2 && off + i < buf.size(); ++i)
-    buf[off + i] = src[i];
-  (right ? p->r_filled : p->l_filled) += size;
-  Drain(false);
+  if (placed)
+    Drain(false);
 }
 
 void OnShadowDMAToDSP(u16* dst, u32 addr, u32 size)

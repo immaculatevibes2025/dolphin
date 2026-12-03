@@ -18,11 +18,29 @@ jobs:
         with:
           arch: x64
 
+      # Compiler cache: only files that changed are recompiled on later builds.
+      - uses: mozilla-actions/sccache-action@v0.0.9
+
+      - name: Disable shared precompiled header (sccache cannot cache /Yu)
+        shell: pwsh
+        run: |
+          $f = "Source\PCH\CMakeLists.txt"
+          (Get-Content $f) -replace '^#\s*return\(\)', 'return()' | Set-Content $f
+          Select-String -Path $f -Pattern 'return\(\)'
+
       - name: Configure
-        run: cmake --preset ninja-release-x64
+        env:
+          SCCACHE_GHA_ENABLED: "true"
+        run: cmake --preset ninja-release-x64 -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
 
       - name: Build
+        env:
+          SCCACHE_GHA_ENABLED: "true"
         run: cmake --build --preset ninja-build-release-x64
+
+      - name: Cache statistics
+        if: always()
+        run: sccache --show-stats
 
       - name: Package
         shell: pwsh

@@ -648,16 +648,16 @@ void OnShadowDMAFromDSP(const u16* src, u32 addr, u32 size)
   if (st.dma_logged < 40)
   {
     ++st.dma_logged;
-    std::string near;
+    std::string hle_where;
     if (!st.pending.empty())
     {
       const auto& p = st.pending.back();
-      near = p.r_addr ? fmt::format(" (newest HLE frame: L {:08x} R {:08x}, {:x} bytes each)",
+      hle_where = p.r_addr ? fmt::format(" (newest HLE frame: L {:08x} R {:08x}, {:x} bytes each)",
                                     p.l_addr, p.r_addr, p.bytes) :
                         fmt::format(" (newest HLE frame: {:08x}, {:x} bytes)", p.l_addr, p.bytes);
     }
     NOTICE_LOG_FMT(DSPHLE, "ShadowLLE: shadow write {:08x} size {:x}, {:x} bytes placed{}", addr,
-                   size, placed, placed ? std::string() : near);
+                   size, placed, placed ? std::string() : hle_where);
   }
   if (placed)
     Drain(false);
